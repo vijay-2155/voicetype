@@ -1,6 +1,7 @@
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 
 use crate::cleanup::{MODES, Mode};
+use crate::gemma::LANGUAGES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -16,6 +17,7 @@ pub struct VoiceTray {
     pub recent: Vec<String>,
     pub auto_stop: f32,
     pub cleanup: Mode,
+    pub language: String,
 }
 
 const AUTO_STOP: [f32; 5] = [0.0, 1.0, 1.5, 2.0, 3.0];
@@ -192,6 +194,23 @@ impl ksni::Tray for VoiceTray {
             }
             .into(),
             SubMenu {
+                label: "Language".into(),
+                icon_name: "applications-education-language".into(),
+                submenu: vec![
+                    RadioGroup {
+                        selected: LANGUAGES.iter().position(|(code, ..)| *code == self.language).unwrap_or(0),
+                        select: Box::new(|this: &mut Self, i| {
+                            this.language = LANGUAGES[i].0.to_string();
+                            send_async(format!("language {}", LANGUAGES[i].0));
+                        }),
+                        options: LANGUAGES.iter().map(|(_, _, label)| RadioItem { label: (*label).into(), ..Default::default() }).collect(),
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+            SubMenu {
                 label: "Text cleanup".into(),
                 icon_name: "tools-check-spelling".into(),
                 submenu: vec![
@@ -264,6 +283,7 @@ mod tests {
                 state: State::Idle, mic: mic.map(str::to_string),
                 mics: vec![("present".into(), "Internal Microphone".into())],
                 recent: Vec::new(), auto_stop: 3.0, cleanup: Mode::Off,
+                language: "en".into(),
             };
             let menu = tray.menu();
             let group = menu.iter().find_map(|item| match item {

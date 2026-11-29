@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Voice typing (Telugu)
+Comment=Start or stop one dictation in Telugu
+Exec=@BIN@ toggle te
+Icon=audio-input-microphone
+NoDisplay=true
+X-KDE-Shortcuts=Meta+Alt+Space

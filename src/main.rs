@@ -1,9 +1,11 @@
 mod audio;
 mod cleanup;
 mod engine;
+mod gemma;
 mod history;
 mod output;
 mod overlay;
+mod residency;
 mod tray;
 
 use std::io::{BufRead, BufReader, Write};
@@ -45,6 +47,7 @@ struct Session {
     stop: Arc<AtomicBool>,
     spec: Spec,
     cleanup: cleanup::Mode,
+    language: String,
 }
 
 struct Ctl {
@@ -62,13 +65,16 @@ impl Ctl {
         let mut parts = line.split_whitespace();
         match parts.next().unwrap_or("") {
             "toggle" => {
+                // `toggle te` dictates this one clip in another language, for a second shortcut.
+                let language = parts.next().filter(|code| gemma::language_name(code).is_some()).map(str::to_string);
                 if self.session.is_some() {
                     self.finish();
                     "stopped".into()
                 } else if self.busy.load(Ordering::SeqCst) {
                     "busy".into()
                 } else {
-                    match self.start() {
+                    let language = language.unwrap_or_else(|| self.settings.language.clone());
+                    match self.start(language) {
                         Ok(()) => "recording".into(),
                         Err(e) => {
                             let _ = self.ui.send(UiMsg::Error(format!("Mic failed: {e}")));
@@ -118,11 +124,20 @@ impl Ctl {
                     self.settings.cleanup = mode;
                     self.settings.save();
                     set_tray(&self.tray, |t| t.cleanup = mode);
-                    let job: fn() = if mode == cleanup::Mode::Off { cleanup::unload } else { cleanup::warm };
-                    std::thread::spawn(job);
                     format!("cleanup {}", mode.name())
                 }
                 None => "usage: cleanup off|grammar|prompt".into(),
+            },
+            "language" => match parts.next().filter(|code| gemma::language_name(code).is_some()) {
+                Some(code) => {
+                    self.settings.language = code.to_string();
+                    self.settings.save();
+
+                    let code = code.to_string();
+                    set_tray(&self.tray, |t| t.language = code.clone());
+                    format!("language {code}")
+                }
+                None => format!("usage: language {}", gemma::LANGUAGES.map(|l| l.0).join("|")),
             },
             "mic" => {
                 let mic = parts.next().filter(|m| *m != "default").map(str::to_string);
@@ -150,16 +165,22 @@ impl Ctl {
         }
     }
 
-    fn start(&mut self) -> Result<()> {
+    /// Loads Gemma in the background so the first clip doesn't wait for it.
+    fn preload(&self) {
+        let engine = self.engine.clone();
+        std::thread::spawn(move || engine.lock().unwrap().preload());
+    }
+
+    fn start(&mut self, language: String) -> Result<()> {
         let ui = self.ui.clone();
         let rec = Recorder::start(self.settings.mic.as_deref(), move |l| {
             let _ = ui.send(UiMsg::Level(l));
         })?;
         let _ = self.ui.send(UiMsg::Listening);
-        let tidy = self.settings.cleanup;
-        if tidy != cleanup::Mode::Off {
-            std::thread::spawn(cleanup::warm);
-        }
+        // Cleanup's prompts and safety checks are written for English.
+        let tidy = if language == "en" { self.settings.cleanup } else { cleanup::Mode::Off };
+        // Reload Gemma while the speaker talks if Ollama let it go.
+        std::thread::spawn(gemma::warm);
         let stop = Arc::new(AtomicBool::new(false));
         let samples = rec.samples.clone();
         let vad = rec.vad.clone();
@@ -174,6 +195,7 @@ impl Ctl {
         let spec: Spec = Arc::new(Mutex::new(None));
         let flag = stop.clone();
         let spec_w = spec.clone();
+        let lang = language.clone();
         std::thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -196,16 +218,16 @@ impl Ctl {
                     };
                     // Hold the engine until the result is stored, so finish() waits and can use it.
                     let mut eng = engine.lock().unwrap();
-                    if let Ok(raw) = eng.transcribe(&clip) {
+                    if let Ok(raw) = eng.transcribe(&clip, &lang) {
                         let text = cleanup::apply(tidy, &raw);
                         *spec_w.lock().unwrap() = Some((l, raw, text));
                     }
                 }
             }
         });
-        self.session = Some(Session { id, rec, stop, spec, cleanup: tidy });
+        self.session = Some(Session { id, rec, stop, spec, cleanup: tidy, language: language.clone() });
         set_tray(&self.tray, |t| t.state = State::Recording);
-        eprintln!("recording");
+        eprintln!("recording ({language})");
         Ok(())
     }
 
@@ -233,7 +255,7 @@ impl Ctl {
                         eprintln!("used the transcript made during the pause");
                         Ok((raw, text))
                     }
-                    None => eng.transcribe(&audio).map(|raw| {
+                    None => eng.transcribe(&audio, &s.language).map(|raw| {
                         let text = cleanup::apply(s.cleanup, &raw);
                         (raw, text)
                     }),
@@ -324,14 +346,6 @@ fn watch_pause(id: u64, wait: f32, vad: &Mutex<Vec<f32>>, ui: &channel::Sender<U
 
 fn daemon() -> Result<()> {
     let engine = Arc::new(Mutex::new(Engine::new()));
-    {
-        let engine = engine.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = engine.lock().unwrap().preload() {
-                eprintln!("preload failed: {e:#}");
-            }
-        });
-    }
     let (tx, rx) = channel::channel();
     let settings = history::Settings::load();
     let recent = history::load().into_iter().rev().take(10).rev().map(|e| e.text).collect();
@@ -344,6 +358,7 @@ fn daemon() -> Result<()> {
             recent,
             auto_stop: settings.auto_stop,
             cleanup: settings.cleanup,
+            language: settings.language.clone(),
         };
         match t.spawn() {
             Ok(h) => Some(h),
@@ -354,6 +369,14 @@ fn daemon() -> Result<()> {
         }
     };
     let ctl = Arc::new(Mutex::new(Ctl { engine, ui: tx, session: None, busy: Arc::new(AtomicBool::new(false)), settings, tray, next_id: 0 }));
+    ctl.lock().unwrap().preload();
+    {
+        let ctl = ctl.clone();
+        residency::spawn(move || {
+            let c = ctl.lock().unwrap();
+            c.session.is_some() || c.busy.load(Ordering::SeqCst)
+        });
+    }
 
     let path = sock_path();
     let _ = std::fs::remove_file(&path);
@@ -402,11 +425,14 @@ fn client(args: &[String]) -> Result<()> {
 }
 
 fn files(args: &[String]) -> Result<()> {
+    let settings = history::Settings::load();
     let mut engine = Engine::new();
+    // VOICETYPE_LANGUAGE overrides the saved language for a test run.
+    let language = std::env::var("VOICETYPE_LANGUAGE").ok().filter(|l| gemma::language_name(l).is_some()).unwrap_or(settings.language);
     for f in args {
         let audio = audio::decode_file(f, std::env::var_os("VOICETYPE_RAW").is_none())?;
         let t = Instant::now();
-        let text = engine.transcribe(&audio)?;
+        let text = engine.transcribe(&audio, &language)?;
         eprintln!("-- {f} ({:.1}s audio, {:.2}s)", audio.len() as f32 / RATE as f32, t.elapsed().as_secs_f32());
         println!("{text}");
     }

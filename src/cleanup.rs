@@ -5,14 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 const URL: &str = "http://127.0.0.1:11434/api/chat";
-const RUNNING_URL: &str = "http://127.0.0.1:11434/api/ps";
-const MODEL: &str = "qwen3.5:2b";
-// Long enough to keep a burst of dictations instant, short enough to hand the GPU back.
-const KEEP_ALIVE: &str = "5m";
-// The model takes about 3 GB; the rest is a margin so other apps are not squeezed.
-const FREE_MIB_NEEDED: u32 = 3500;
-// Ollama reloads the model if this differs between calls, so warm() must match apply().
-const NUM_CTX: u32 = 2048;
+// Cleanup reuses the Gemma model that just transcribed the clip, with the same settings,
+// so Ollama never loads a second model or reloads this one.
+use crate::gemma::{KEEP_ALIVE, MODEL, NUM_CTX};
+// Gemma takes about 2.8 GB; the rest is a margin so other apps are not squeezed.
+const FREE_MIB_NEEDED: u32 = 3200;
 const MIN_WORDS: usize = 4;
 
 static NO_ROOM: AtomicBool = AtomicBool::new(false);
@@ -83,17 +80,6 @@ fn post(body: &Value, timeout_secs: u32) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
-fn is_loaded() -> bool {
-    let Ok(out) = Command::new("curl").args(["-sS", "--max-time", "2", RUNNING_URL]).stderr(Stdio::null()).output() else { return false };
-    let Ok(running) = serde_json::from_slice::<Value>(&out.stdout) else { return false };
-    running["models"].as_array().is_some_and(|models| models.iter().any(|m| m["name"] == MODEL))
-}
-
-fn free_gpu_mib() -> Option<u32> {
-    let out = Command::new("nvidia-smi").args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
-}
-
 /// Without a reading (no NVIDIA tools), leave the decision to Ollama.
 fn has_room(free_mib: Option<u32>) -> bool {
     free_mib.is_none_or(|free| free >= FREE_MIB_NEEDED)
@@ -101,17 +87,13 @@ fn has_room(free_mib: Option<u32>) -> bool {
 
 /// Loads the model while the speaker talks, unless other apps need the GPU memory.
 pub fn warm() {
-    let room = is_loaded() || has_room(free_gpu_mib());
+    let room = crate::gemma::is_loaded() || has_room(crate::residency::free_gpu_mib());
     NO_ROOM.store(!room, Ordering::SeqCst);
     if room {
         post(&json!({"model": MODEL, "keep_alive": KEEP_ALIVE, "options": {"num_ctx": NUM_CTX}}), 60);
     }
 }
 
-/// Frees the model's GPU memory right away.
-pub fn unload() {
-    post(&json!({"model": MODEL, "keep_alive": 0}), 10);
-}
 
 /// Returns the cleaned text, or `raw` unchanged if the model fails or its reply looks wrong.
 pub fn apply(mode: Mode, raw: &str) -> String {
@@ -122,6 +104,11 @@ pub fn apply(mode: Mode, raw: &str) -> String {
         Mode::Prompt => (PROMPT, &PROMPT_EXAMPLES),
     };
     if count < MIN_WORDS {
+        return raw.to_string();
+    }
+    if romanized_indic(raw) {
+        // The model would translate it to English rather than tidy it.
+        eprintln!("cleanup skipped, text looks like Telugu or Hindi in English letters");
         return raw.to_string();
     }
     if NO_ROOM.load(Ordering::SeqCst) {
@@ -155,6 +142,23 @@ pub fn apply(mode: Mode, raw: &str) -> String {
             raw.to_string()
         }
     }
+}
+
+// Common Telugu and Hindi words as people write them in English letters. Words that are also
+// English ("main", "hum", "ra") are left out.
+const INDIC_WORDS: [&str; 64] = [
+    "nenu", "meeru", "naaku", "neeku", "nuvvu", "ela", "enti", "emi", "ledu", "undi", "unnadi", "unnaru", "chesi", "cheyali",
+    "cheyyali", "chestha", "chestunna", "avvali", "kavali", "kaadu", "ante", "inka", "ippudu", "ikkada", "akkada", "bagunnara",
+    "baagunnara", "bagundi", "manam", "chala", "chaala", "enduku", "evaru", "ekkada", "eppudu", "vachi", "vellu", "vellali",
+    "cheppu", "cheppandi", "andi", "kada", "kuda", "kooda", "hai", "nahi", "nahin", "kya", "kaise", "kyun", "kyon", "mein",
+    "aap", "tum", "karna", "karo", "raha", "rahi", "hoga", "bhai", "yaar", "accha", "theek", "matlab",
+];
+
+/// True when at least two words, and a fifth of all words, are Telugu or Hindi in English letters.
+fn romanized_indic(text: &str) -> bool {
+    let words = tokens(text);
+    let hits = words.iter().filter(|w| INDIC_WORDS.contains(&w.as_str())).count();
+    hits >= 2 && hits * 5 >= words.len()
 }
 
 fn tokens(text: &str) -> Vec<String> {
@@ -217,6 +221,17 @@ mod tests {
         let raw = "so we can add the so we can do it so I think so I think I'm thinking that can we add this filter";
         assert_eq!(accept(Mode::Prompt, raw, "Can we add this filter?"), Some("Can we add this filter?"));
         assert_eq!(accept(Mode::Grammar, raw, "Can we add this filter?"), None);
+    }
+
+    #[test]
+    fn romanized_telugu_and_hindi_are_not_cleaned() {
+        assert!(romanized_indic("Telugu ela switch avvali?"));
+        assert!(romanized_indic("Andro bagunnara, nenu me Vijay Kumar ni maatlaadutunnaanu."));
+        assert!(romanized_indic("bhai kya kar raha hai aaj"));
+        assert!(!romanized_indic("Can you check the login page because it is not working?"));
+        assert!(!romanized_indic("The main thing is that we ran the hum test in the main branch."));
+        assert!(!romanized_indic("So that is the thing. I will upload the questions, ante we discuss it later today with the whole team."));
+        assert_eq!(apply(Mode::Prompt, "Telugu ela switch avvali ra?"), "Telugu ela switch avvali ra?");
     }
 
     #[test]

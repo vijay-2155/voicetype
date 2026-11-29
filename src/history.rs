@@ -61,6 +61,8 @@ pub struct Settings {
     pub mic: Option<String>,
     pub auto_stop: f32,
     pub cleanup: crate::cleanup::Mode,
+    /// Language code from `gemma::LANGUAGES`.
+    pub language: String,
 }
 
 impl Settings {
@@ -70,6 +72,7 @@ impl Settings {
             mic: v["mic"].as_str().map(str::to_string),
             auto_stop: v["auto_stop"].as_f64().unwrap_or(2.0) as f32,
             cleanup: crate::cleanup::Mode::from_setting(&v["cleanup"]),
+            language: v["language"].as_str().filter(|l| crate::gemma::language_name(l).is_some()).unwrap_or("en").to_string(),
         }
     }
 
@@ -78,12 +81,17 @@ impl Settings {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, json!({"mic": self.mic, "auto_stop": self.auto_stop, "cleanup": self.cleanup.name()}).to_string());
+        let _ = std::fs::write(p, json!({
+            "mic": self.mic,
+            "auto_stop": self.auto_stop,
+            "cleanup": self.cleanup.name(),
+            "language": self.language,
+        }).to_string());
     }
 }
 
 const DEFAULT_WORDS: &str = "# Names and words VoiceType should spell your way, one per line.
-# Whisper gets this list as a hint, so it writes \"Claude\" instead of \"cloud\".
+# Gemma gets this list as a hint, so it writes \"Claude\" instead of \"cloud\".
 #
 # If a word still comes out wrong, add a fix:  what it writes => what you want
 # Example:  cloud code => Claude Code
