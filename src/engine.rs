@@ -75,6 +75,8 @@ pub struct Engine {
     lid: Option<lid::Model>,
     threads: usize,
     pub last_lang: Option<String>,
+    /// The last full transcript came from Gemma, not TinyASR.
+    pub by_gemma: bool,
     pub auto_languages: Vec<String>,
     /// App and project names, so spoken commands are heard right.
     pub hints: Vec<String>,
@@ -84,7 +86,7 @@ impl Engine {
     pub fn new() -> Self {
         // More threads than fast cores slow TinyASR down; its authors measured 4 as the useful limit.
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
-        Self { packs: HashMap::new(), lid: None, threads, last_lang: None, auto_languages: vec!["en".into(), "te".into()], hints: Vec::new() }
+        Self { packs: HashMap::new(), lid: None, threads, last_lang: None, by_gemma: false, auto_languages: vec!["en".into(), "te".into()], hints: Vec::new() }
     }
 
     pub fn preload(&mut self) -> Result<()> {
@@ -141,16 +143,33 @@ impl Engine {
         Ok(lang)
     }
 
+    /// `fast` is the live preview, which always uses TinyASR.
     pub fn transcribe(&mut self, profile: Profile, audio: &[f32], fast: bool, abort: Option<&Arc<AtomicBool>>) -> Result<String> {
         let lang = match profile {
             Profile::Auto => self.pick_language(audio)?,
             p => p.name().to_string(),
         };
         self.last_lang = Some(lang.clone());
+        if !fast {
+            self.by_gemma = false;
+            if lang == "en" && crate::gemma::on() {
+                match crate::gemma::transcribe(audio) {
+                    Ok(text) => {
+                        self.by_gemma = true;
+                        return Ok(crate::history::apply_fixes(&text, &crate::history::words().fixes));
+                    }
+                    Err(e) => eprintln!("using TinyASR instead: {e:#}"),
+                }
+            }
+        }
+        self.tiny(&lang, audio, fast, abort)
+    }
+
+    pub fn tiny(&mut self, lang: &str, audio: &[f32], fast: bool, abort: Option<&Arc<AtomicBool>>) -> Result<String> {
         let words = crate::history::words();
         let hints: Vec<String> = if fast { Vec::new() } else { words.names.iter().chain(&self.hints).cloned().collect() };
-        let models = self.load(&lang)?;
-        let mut t = Transcription::new(models, &lang, if fast { 1 } else { DEFAULT_BEAM }).map_err(|e| anyhow!(e))?;
+        let models = self.load(lang)?;
+        let mut t = Transcription::new(models, lang, if fast { 1 } else { DEFAULT_BEAM }).map_err(|e| anyhow!(e))?;
         t.set_context_phrases(&hints.iter().map(String::as_str).collect::<Vec<_>>(), DEFAULT_CONTEXT_SCORE);
         t.push(audio);
         t.finish();

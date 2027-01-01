@@ -1,6 +1,7 @@
 mod audio;
 mod commands;
 mod engine;
+mod gemma;
 mod history;
 mod hotkey;
 mod output;
@@ -154,6 +155,25 @@ impl Ctl {
                 }
                 None => "usage: mode en|te|hi|auto".into(),
             },
+            "gemma" => match parts.next() {
+                Some(word @ ("on" | "off")) => {
+                    let on = word == "on";
+                    gemma::ON.store(on, Ordering::SeqCst);
+                    self.settings.gemma = on;
+                    self.settings.save();
+                    set_tray(&self.tray, |t| t.gemma = on);
+                    let ui = self.ui.clone();
+                    std::thread::spawn(move || {
+                        if !on {
+                            gemma::stop();
+                        } else if let Err(e) = gemma::warm() {
+                            let _ = ui.send(UiMsg::Error(format!("{e}")));
+                        }
+                    });
+                    format!("gemma {word}")
+                }
+                _ => "usage: gemma on|off".into(),
+            },
             "mic" => {
                 let mic = parts.next().filter(|m| *m != "default").map(str::to_string);
                 self.settings.mic = mic.clone();
@@ -197,6 +217,13 @@ impl Ctl {
             None => self.record()?,
         };
         let _ = self.ui.send(UiMsg::Listening(profile.label()));
+        if gemma::on() && matches!(profile, Profile::En | Profile::Auto) {
+            std::thread::spawn(|| {
+                if let Err(e) = gemma::warm() {
+                    eprintln!("Gemma isn't ready: {e:#}");
+                }
+            });
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let samples = rec.samples.clone();
         let vad = rec.vad.clone();
@@ -285,7 +312,7 @@ impl Ctl {
             let (audio, vad) = s.rec.stop();
             let _ = audio::write_wav(&runtime_dir().join("voicetype-last.wav"), &audio);
             let result = if audio.is_empty() {
-                Ok((String::new(), None))
+                Ok(Heard::default())
             } else {
                 let mut eng = engine.lock().unwrap();
                 eng.hints = catalog.hints();
@@ -296,7 +323,7 @@ impl Ctl {
                 hear(&mut eng, s.profile, &audio, early.map(|(_, text)| text), &catalog)
             };
             // The engine is free again here, so a slow AI service never blocks the next recording.
-            let result = result.map(|(text, english)| corrected(text, english, &catalog));
+            let result = result.map(|heard| corrected(heard, &catalog));
             match result {
                 Ok(text) if !text.is_empty() => {
                     eprintln!("{:.1}s audio -> {:.2}s: {text}", audio.len() as f32 / RATE as f32, t.elapsed().as_secs_f32());
@@ -328,35 +355,52 @@ impl Ctl {
     }
 }
 
+/// What was heard, and up to two readings of it for the AI model to compare, best one first.
+#[derive(Default)]
+struct Heard {
+    text: String,
+    readings: Vec<String>,
+}
+
 /// Commands are in English whatever language is chosen, and names like "Ramayana" in an Indian accent can pass for Telugu.
-/// So a short clip heard in another language is also read as English, and that counts only if it is a command.
-/// Returns the text, and the English reading when it wasn't one.
-fn hear(eng: &mut Engine, profile: Profile, audio: &[f32], early: Option<String>, catalog: &Catalog) -> Result<(String, Option<String>)> {
+/// So a short clip that wasn't heard as a command is also read by TinyASR as English, which knows the app and file names.
+/// That counts only if it is a command, or as a second reading for the AI model.
+fn hear(eng: &mut Engine, profile: Profile, audio: &[f32], early: Option<String>, catalog: &Catalog) -> Result<Heard> {
     let text = match early {
         Some(text) => text,
         None => eng.transcribe(profile, audio, false, None)?,
     };
+    let alone = |text: String| Heard { readings: vec![text.clone()], text };
     let english = eng.last_lang.as_deref() == Some("en");
-    if english || audio.len() > 12 * RATE || catalog.parse(&text, window::active).is_some() {
-        return Ok((text, None));
+    let short = audio.len() <= 12 * RATE;
+    if catalog.parse(&text, window::active).is_some() || (english && !eng.by_gemma) || (!english && !short) {
+        return Ok(alone(text));
     }
-    match eng.transcribe(Profile::En, audio, false, None) {
-        Ok(en) if catalog.parse(&en, window::active).is_some() => Ok((en, None)),
-        Ok(en) => Ok((text, Some(en))),
-        Err(_) => Ok((text, None)),
-    }
+    Ok(match eng.tiny("en", audio, false, None) {
+        Ok(en) if short && catalog.parse(&en, window::active).is_some() => alone(en),
+        // Gemma can skip part of what was said without any error.
+        Ok(en) if english && text.chars().count() * 3 < en.chars().count() * 2 => {
+            eprintln!("Gemma left words out, using TinyASR: {text}");
+            alone(en)
+        }
+        // In English the AI model did best with TinyASR's reading first: 41 of 80 clips right, against 36 with Gemma's first.
+        Ok(en) if english && !en.is_empty() => Heard { readings: vec![en, text.clone()], text },
+        Ok(en) => Heard { readings: vec![text.clone(), en], text },
+        Err(_) => alone(text),
+    })
 }
 
 /// Lets the AI model correct the text, if one is set up. A sentence that already is a command needs no help.
-fn corrected(text: String, english: Option<String>, catalog: &Catalog) -> String {
+fn corrected(heard: Heard, catalog: &Catalog) -> String {
+    let Heard { text, readings } = heard;
     if text.is_empty() || catalog.parse(&text, window::active).is_some() {
         return text;
     }
     let names: Vec<String> = history::words().names.into_iter().chain(catalog.names()).collect();
     let t = Instant::now();
-    match writer::fix(&text, english.as_deref(), &names) {
+    match writer::fix(&readings[0], readings.get(1).map(String::as_str), &names) {
         Ok(Some(fixed)) => {
-            eprintln!("AI correction in {:.2}s, heard: {text}", t.elapsed().as_secs_f32());
+            eprintln!("AI correction in {:.2}s, heard: {}", t.elapsed().as_secs_f32(), readings.join(" | "));
             fixed
         }
         Ok(None) => text,
@@ -478,8 +522,10 @@ fn daemon() -> Result<()> {
             }
         });
     }
+    std::thread::spawn(gemma::stop_when_idle);
     let (tx, rx) = channel::channel();
     let settings = history::Settings::load();
+    gemma::ON.store(settings.gemma, Ordering::SeqCst);
     engine.lock().unwrap().hints = Catalog::load(&settings.projects).hints();
     let recent = history::load().into_iter().rev().take(10).rev().map(|e| e.text).collect();
     let tray = {
@@ -491,6 +537,7 @@ fn daemon() -> Result<()> {
             mics: tray::list_mics(),
             recent,
             auto_stop: settings.auto_stop,
+            gemma: settings.gemma,
         };
         match t.spawn() {
             Ok(h) => Some(h),
@@ -564,17 +611,19 @@ fn files(args: &[String]) -> Result<()> {
     let mut engine = Engine::new();
     let settings = history::Settings::load();
     engine.auto_languages = settings.languages;
+    gemma::ON.store(settings.gemma, Ordering::SeqCst);
     let catalog = Catalog::load(&settings.projects);
     engine.hints = catalog.hints();
-    for f in rest {
+    let result = rest.iter().try_for_each(|f| -> Result<()> {
         let audio = audio::decode_file(f, std::env::var_os("VOICETYPE_RAW").is_none())?;
         let t = Instant::now();
-        let (text, english) = hear(&mut engine, profile, &audio, None, &catalog)?;
-        let text = corrected(text, english, &catalog);
+        let text = corrected(hear(&mut engine, profile, &audio, None, &catalog)?, &catalog);
         eprintln!("-- {f} ({:.1}s audio, {:.2}s)", audio.len() as f32 / RATE as f32, t.elapsed().as_secs_f32());
         println!("{text}");
-    }
-    Ok(())
+        Ok(())
+    });
+    gemma::stop();
+    result
 }
 
 /// Shows what a sentence would do, without doing it.

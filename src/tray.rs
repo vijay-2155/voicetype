@@ -1,4 +1,4 @@
-use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 
 use crate::engine::Profile;
 
@@ -16,6 +16,7 @@ pub struct VoiceTray {
     pub mics: Vec<(String, String)>,
     pub recent: Vec<String>,
     pub auto_stop: f32,
+    pub gemma: bool,
 }
 
 const AUTO_STOP: [f32; 5] = [0.0, 1.0, 1.5, 2.0, 3.0];
@@ -147,6 +148,16 @@ impl ksni::Tray for VoiceTray {
                     }
                     .into(),
                 ],
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Listen with Gemma too (English)".into(),
+                checked: self.gemma,
+                activate: Box::new(|this: &mut Self| {
+                    this.gemma = !this.gemma;
+                    send_async(format!("gemma {}", if this.gemma { "on" } else { "off" }));
+                }),
                 ..Default::default()
             }
             .into(),

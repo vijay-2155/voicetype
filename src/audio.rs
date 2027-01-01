@@ -174,6 +174,10 @@ impl Drop for Recorder {
 }
 
 pub fn write_wav(path: &std::path::Path, audio: &[f32]) -> std::io::Result<()> {
+    std::fs::write(path, wav(audio))
+}
+
+pub fn wav(audio: &[f32]) -> Vec<u8> {
     let data: Vec<u8> = audio
         .iter()
         .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
@@ -192,7 +196,7 @@ pub fn write_wav(path: &std::path::Path, audio: &[f32]) -> std::io::Result<()> {
     h.extend_from_slice(b"data");
     h.extend_from_slice(&(data.len() as u32).to_le_bytes());
     h.extend_from_slice(&data);
-    std::fs::write(path, h)
+    h
 }
 
 pub fn decode_file(path: &str, clean: bool) -> Result<Vec<f32>> {

@@ -30,16 +30,16 @@ pub fn write(speech: &str, window: &str, selected: &str) -> Result<String> {
 }
 
 /// Corrects a transcript. None if no AI service is set up or `"fix": false` turns this off.
-/// `english` is a second reading of the same audio by the English model.
-pub fn fix(text: &str, english: Option<&str>, names: &[String]) -> Result<Option<String>> {
+/// `second` is another model's reading of the same audio.
+pub fn fix(text: &str, second: Option<&str>, names: &[String]) -> Result<Option<String>> {
     let Ok(raw) = std::fs::read_to_string(config_file()) else { return Ok(None) };
     let cfg: Value = serde_json::from_str(&raw).with_context(|| format!("{} is not valid JSON", config_file().display()))?;
     if cfg["fix"] == false {
         return Ok(None);
     }
     let mut ask = format!("Transcript: {text}");
-    if let Some(english) = english.filter(|e| !e.is_empty()) {
-        ask += &format!("\nEnglish-only reading: {english}");
+    if let Some(second) = second.filter(|s| !s.is_empty()) {
+        ask += &format!("\nSecond reading: {second}");
     }
     let fixed = complete(&cfg, &format!("{FIXING}Names: {}", names.join(", ")), &ask, FIX_SECONDS)?;
     if !same_size(text, &fixed) {

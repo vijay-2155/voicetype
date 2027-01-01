@@ -18,6 +18,7 @@ Talk to your Linux computer. Hold **Ctrl**, speak, and let go: your words are ty
 - **ydotool** for typing, and permission to use the keyboard devices. The installer tells you how to set this up.
 - **Rust** (cargo) to build it.
 - Optional: [Claude Code](https://claude.com/claude-code) for tasks.
+- Optional: [Ollama](https://ollama.com) and a graphics card with about 3 GB free, to [listen with Gemma too](#listening-with-gemma-too).
 
 ## Install
 
@@ -92,7 +93,7 @@ Once this file exists, **the text of everything you dictate is sent to that serv
 
 For "write", "draft", "compose" and "reply" sentences, the title of your current window is sent too, and your selected text if you say "reply" or "this". Read long text before you use it: asked for a long post, the model can add details you never said.
 
-**Tray menu:** start or stop dictation, language (English / Telugu / Hindi / Detect), microphone, auto-stop after a pause (only when you start it with `toggle` or the tray), your last 10 dictations (click to copy), *Type last again*, *Edit words and names…*, and *History…*.
+**Tray menu:** start or stop dictation, language (English / Telugu / Hindi / Detect), *Listen with Gemma too*, microphone, auto-stop after a pause (only when you start it with `toggle` or the tray), your last 10 dictations (click to copy), *Type last again*, *Edit words and names…*, and *History…*.
 
 **Commands:**
 
@@ -102,6 +103,7 @@ voicetype stop                  # stop and type now
 voicetype cancel                # stop and throw the clip away
 voicetype status                # recording / busy / idle
 voicetype mode auto|en|te       # language
+voicetype gemma on|off          # listen with Gemma too
 voicetype autostop 2            # seconds of silence before it types (0 = off)
 voicetype try "open vlc"         # show what a sentence would do
 voicetype history               # open the history window
@@ -143,6 +145,19 @@ curl -L https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/bn.
 Then set `"languages": ["en", "bn"]` in `~/.config/voicetype/settings.json` and run `systemctl --user restart voicetype`.
 
 On 60 recordings per language from the public FLEURS test set, VoiceType got about 7% of English words and 29% of Telugu words wrong, and picked the right language for 119 of 120. Short everyday sentences are usually easier than that test. Mixing Telugu and English in one sentence hasn't been measured.
+
+## Listening with Gemma too
+
+With an AI service set up, VoiceType can have Google's Gemma 4 E2B listen to each English clip as well, and the AI compares both readings. On 80 short Indian English recordings from Common Voice, that got about 10% of words wrong instead of 12%, and 39 or 40 sentences fully right instead of 32. It takes about 0.2 seconds longer.
+
+```bash
+ollama pull gemma4:e2b-it-qat   # 4.3 GB
+voicetype gemma on              # or tick it in the tray
+```
+
+You don't need to keep Ollama running. VoiceType starts it when you hold Ctrl and stops it after 5 minutes without use, which frees about 3 GB of graphics memory. The first clip after a break waits a few seconds for Gemma to load. If Gemma fails or takes longer than 15 seconds, TinyASR is used alone.
+
+Without an AI service, Gemma's text is typed as it is, and it is no better than TinyASR's: on the same recordings it got 13% of words wrong against 11.5%. Telugu and Hindi always use TinyASR, because Gemma did worse there: 33% against 21% of Telugu words wrong and 19% against 12% of Hindi, on 30 FLEURS recordings each.
 
 ## Troubleshooting
 

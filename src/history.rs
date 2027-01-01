@@ -62,6 +62,8 @@ pub struct Settings {
     pub languages: Vec<String>,
     /// Folder that holds your projects, for Claude Code tasks.
     pub projects: String,
+    /// Listen with Gemma too. Needs Ollama and a graphics card.
+    pub gemma: bool,
 }
 
 impl Settings {
@@ -77,6 +79,7 @@ impl Settings {
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| vec!["en".into(), "te".into()]),
             projects: v["projects"].as_str().unwrap_or("~/dev").to_string(),
+            gemma: v["gemma"] == true,
         }
     }
 
@@ -85,7 +88,7 @@ impl Settings {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, json!({"profile": self.profile, "mic": self.mic, "auto_stop": self.auto_stop, "languages": self.languages, "projects": self.projects}).to_string());
+        let _ = std::fs::write(p, json!({"profile": self.profile, "mic": self.mic, "auto_stop": self.auto_stop, "languages": self.languages, "projects": self.projects, "gemma": self.gemma}).to_string());
     }
 }
 
