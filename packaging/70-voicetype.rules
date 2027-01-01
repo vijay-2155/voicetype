@@ -1,0 +1,5 @@
+# Lets the person logged in at this computer (not other users) use the keyboard and mouse devices directly.
+# VoiceType needs it to see Ctrl being held. Every program you run can then read your keystrokes too.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"
+KERNEL=="uinput", OPTIONS+="static_node=uinput", TAG+="uaccess"

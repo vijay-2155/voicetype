@@ -60,13 +60,17 @@ pub struct Settings {
     pub mic: Option<String>,
     pub auto_stop: f32,
     pub languages: Vec<String>,
+    /// Folder that holds your projects, for Claude Code tasks.
+    pub projects: String,
+    /// Listen with Gemma too. Needs Ollama and a graphics card.
+    pub gemma: bool,
 }
 
 impl Settings {
     pub fn load() -> Self {
         let v: Value = std::fs::read_to_string(settings_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
         Self {
-            profile: v["profile"].as_str().unwrap_or("auto").to_string(),
+            profile: v["profile"].as_str().unwrap_or("en").to_string(),
             mic: v["mic"].as_str().map(str::to_string),
             auto_stop: v["auto_stop"].as_f64().unwrap_or(2.0) as f32,
             languages: v["languages"]
@@ -74,6 +78,8 @@ impl Settings {
                 .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect::<Vec<_>>())
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| vec!["en".into(), "te".into()]),
+            projects: v["projects"].as_str().unwrap_or("~/dev").to_string(),
+            gemma: v["gemma"] == true,
         }
     }
 
@@ -82,12 +88,12 @@ impl Settings {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(p, json!({"profile": self.profile, "mic": self.mic, "auto_stop": self.auto_stop, "languages": self.languages}).to_string());
+        let _ = std::fs::write(p, json!({"profile": self.profile, "mic": self.mic, "auto_stop": self.auto_stop, "languages": self.languages, "projects": self.projects, "gemma": self.gemma}).to_string());
     }
 }
 
 const DEFAULT_WORDS: &str = "# Names and words VoiceType should spell your way, one per line.
-# Whisper gets this list as a hint, so it writes \"Claude\" instead of \"cloud\".
+# They are used as a spelling hint, so it writes \"Claude\" instead of \"cloud\".
 #
 # If a word still comes out wrong, add a fix:  what it writes => what you want
 # Example:  cloud code => Claude Code
@@ -99,15 +105,7 @@ Codex
 ChatGPT
 GitHub
 WhatsApp
-PlotDial
 VoiceType
-Telugu
-Tenglish
-Rajesh
-Vijay
-Rust
-Kotlin
-Supabase
 ";
 
 pub fn words_file() -> PathBuf {
@@ -123,7 +121,7 @@ pub fn words_file() -> PathBuf {
 
 #[derive(Default)]
 pub struct Words {
-    pub prompt: Option<String>,
+    pub names: Vec<String>,
     pub fixes: Vec<(String, String)>,
 }
 
@@ -137,8 +135,7 @@ pub fn words() -> Words {
             _ => names.push(line.to_string()),
         }
     }
-    names.truncate(80);
-    Words { prompt: (!names.is_empty()).then(|| format!("{}.", names.join(", "))), fixes }
+    Words { names, fixes }
 }
 
 pub fn apply_fixes(text: &str, fixes: &[(String, String)]) -> String {
@@ -183,6 +180,7 @@ fn ago(t: u64) -> String {
 fn profile_label(p: &str) -> &str {
     match p {
         "te" => "తెలుగు",
+        "hi" => "हिन्दी",
         "en" => "English",
         _ => "Auto",
     }
@@ -210,7 +208,7 @@ impl eframe::App for HistoryApp {
             ui.label(egui::RichText::new(format!("{} dictations", shown.len())).weak());
             ui.add_space(6.0);
             if shown.is_empty() {
-                ui.label(if self.entries.is_empty() { "Nothing yet. Press Meta+Space and speak." } else { "No matches." });
+                ui.label(if self.entries.is_empty() { "Nothing yet. Hold Ctrl and speak." } else { "No matches." });
                 return;
             }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {

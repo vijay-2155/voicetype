@@ -4,16 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+use anyhow::{Context, Result, anyhow, bail};
+use tinyasr::{DEFAULT_BEAM, DEFAULT_CONTEXT_SCORE, Models, Transcription, lid};
 
 pub const RATE: usize = 16000;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
     Auto,
     En,
     Te,
+    Hi,
 }
 
 impl Profile {
@@ -22,6 +23,7 @@ impl Profile {
             "auto" => Some(Self::Auto),
             "en" => Some(Self::En),
             "te" => Some(Self::Te),
+            "hi" => Some(Self::Hi),
             _ => None,
         }
     }
@@ -31,14 +33,7 @@ impl Profile {
             Self::Auto => "AUTO",
             Self::En => "EN",
             Self::Te => "తెలుగు",
-        }
-    }
-
-    fn model_file(self) -> &'static str {
-        match self {
-            Self::Te if model_dir().join("ggml-telugu-medium-q5_0.bin").exists() => "ggml-telugu-medium-q5_0.bin",
-            Self::Te => "ggml-telugu-medium.bin",
-            _ => "ggml-large-v3-turbo-q5_0.bin",
+            Self::Hi => "हिन्दी",
         }
     }
 
@@ -47,18 +42,10 @@ impl Profile {
             Self::Auto => "auto",
             Self::En => "en",
             Self::Te => "te",
-        }
-    }
-
-    fn chunk_secs(self) -> Option<usize> {
-        match self {
-            Self::Te => Some(8),
-            _ => None,
+            Self::Hi => "hi",
         }
     }
 }
-
-const INDIC: [&str; 12] = ["hi", "te", "ta", "kn", "ml", "mr", "bn", "gu", "pa", "ur", "sa", "ne"];
 
 pub fn model_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("VOICETYPE_MODELS") {
@@ -70,180 +57,156 @@ pub fn model_dir() -> PathBuf {
         .join("voicetype/models")
 }
 
+/// Packs are named after the languages they hold, e.g. `ta-te-kn-ml.tzf`.
+fn pack_for(lang: &str) -> Option<PathBuf> {
+    let mut packs: Vec<PathBuf> = std::fs::read_dir(model_dir())
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "tzf"))
+        .filter(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().split('-').any(|l| l == lang)))
+        .collect();
+    packs.sort();
+    packs.into_iter().next()
+}
+
 pub struct Engine {
-    states: HashMap<&'static str, WhisperState>,
-    threads: i32,
+    packs: HashMap<PathBuf, Models>,
+    lid: Option<lid::Model>,
+    threads: usize,
+    pub last_lang: Option<String>,
+    /// The last full transcript came from Gemma, not TinyASR.
+    pub by_gemma: bool,
     pub auto_languages: Vec<String>,
+    /// App and project names, so spoken commands are heard right.
+    pub hints: Vec<String>,
 }
 
 impl Engine {
     pub fn new() -> Self {
-        prefer_discrete_gpu();
-        if std::env::var_os("VOICETYPE_DEBUG").is_none() {
-            whisper_rs::install_logging_hooks();
+        // More threads than fast cores slow TinyASR down; its authors measured 4 as the useful limit.
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+        Self { packs: HashMap::new(), lid: None, threads, last_lang: None, by_gemma: false, auto_languages: vec!["en".into(), "te".into()], hints: Vec::new() }
+    }
+
+    pub fn preload(&mut self) -> Result<()> {
+        for lang in self.auto_languages.clone() {
+            self.load(&lang)?;
         }
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
-        Self { states: HashMap::new(), threads, auto_languages: vec!["en".into(), "te".into()] }
+        if self.auto_languages.len() > 1 {
+            self.lid()?;
+        }
+        Ok(())
     }
 
-    pub fn preload(&mut self, profile: Profile) -> Result<()> {
-        self.state(profile).map(|_| ())
-    }
-
-    fn state(&mut self, profile: Profile) -> Result<&mut WhisperState> {
-        let file = profile.model_file();
-        if !self.states.contains_key(file) {
-            let path = model_dir().join(file);
-            if !path.exists() {
-                bail!("model not installed: {}", path.display());
-            }
+    fn load(&mut self, lang: &str) -> Result<&Models> {
+        let path = pack_for(lang).ok_or_else(|| anyhow!("no speech model for \"{lang}\" in {}", model_dir().display()))?;
+        if !self.packs.contains_key(&path) {
             let t = Instant::now();
-            let mut params = WhisperContextParameters::default();
-            params.use_gpu(true).flash_attn(true);
-            let ctx = WhisperContext::new_with_params(&path, params)
-                .with_context(|| format!("loading {}", path.display()))?;
-            let state = ctx.create_state().context("creating whisper state")?;
-            eprintln!("loaded {file} in {:.1}s", t.elapsed().as_secs_f32());
-            self.states.insert(file, state);
+            let mut m = Models::load_file(&path, model_dir().join("silero_vad.onnx")).map_err(|e| anyhow!("loading {}: {e}", path.display()))?;
+            m.set_threads(self.threads);
+            eprintln!("loaded {} in {:.2}s", path.display(), t.elapsed().as_secs_f32());
+            self.packs.insert(path.clone(), m);
         }
-        Ok(self.states.get_mut(file).unwrap())
+        Ok(&self.packs[&path])
+    }
+
+    fn lid(&mut self) -> Result<&lid::Model> {
+        if self.lid.is_none() {
+            let path = model_dir().join("tinylid.bin");
+            let mut m = lid::Model::from_file(&path).map_err(|e| anyhow!("loading {}: {e}", path.display()))?;
+            let vad = std::fs::read(model_dir().join("silero_vad.onnx")).context("reading silero_vad.onnx")?;
+            m.set_vad(&vad).map_err(|e| anyhow!("{e}"))?;
+            m.set_threads(self.threads);
+            self.lid = Some(m);
+        }
+        Ok(self.lid.as_ref().unwrap())
     }
 
     fn pick_language(&mut self, audio: &[f32]) -> Result<String> {
-        if self.auto_languages.len() == 1 {
-            return Ok(self.auto_languages[0].clone());
+        let langs: Vec<String> = self.auto_languages.iter().filter(|l| pack_for(l).is_some()).cloned().collect();
+        match langs.as_slice() {
+            [] => bail!("no speech models in {}. Run ./install.sh", model_dir().display()),
+            [only] => return Ok(only.clone()),
+            _ => {}
         }
-        let threads = self.threads as usize;
-        let mut clip = audio[..audio.len().min(RATE * 30)].to_vec();
-        clip.resize(clip.len().max(RATE + RATE / 10), 0.0);
-        let state = self.state(Profile::Auto)?;
-        state.pcm_to_mel(&clip, threads).context("mel")?;
-        let (_, probs) = state.lang_detect(0, threads).context("language detection")?;
-        let score = |l: &str| whisper_rs::get_lang_id(l).and_then(|i| probs.get(i as usize).copied()).unwrap_or(0.0);
-        let top = (0..probs.len()).max_by(|a, b| probs[*a].total_cmp(&probs[*b])).and_then(|i| whisper_rs::get_lang_str(i as i32)).unwrap_or("en");
-        let allowed = |l: &str| self.auto_languages.iter().any(|a| a == l);
-        let indic: f32 = INDIC.iter().map(|l| score(l)).sum();
-        let te = allowed("te") && model_dir().join(Profile::Te.model_file()).exists();
-        let best = if te && top != "te" && (indic >= 0.05 || (top == "en" && score("en") < 0.85)) {
-            "te".to_string()
-        } else if allowed(top) && top != "te" {
-            top.to_string()
-        } else if te && INDIC.contains(&top) {
-            "te".to_string()
-        } else {
-            self.auto_languages.iter().filter(|l| te || *l != "te").max_by(|a, b| score(a).total_cmp(&score(b))).cloned().unwrap_or_else(|| "en".into())
-        };
+        let codes: Vec<&str> = langs.iter().map(String::as_str).collect();
+        let found = likeliest(self.lid()?, audio, &codes);
         if std::env::var_os("VOICETYPE_DEBUG").is_some() {
-            let all: Vec<String> = self.auto_languages.iter().map(|l| format!("{l}={:.2}", score(l))).collect();
-            let mut ids: Vec<usize> = (0..probs.len()).collect();
-            ids.sort_by(|a, b| probs[*b].total_cmp(&probs[*a]));
-            let top5: Vec<String> = ids.iter().take(6).map(|&i| format!("{}={:.2}", whisper_rs::get_lang_str(i as i32).unwrap_or("?"), probs[i])).collect();
-            eprintln!("language: {best} (top: {}; {})", top5.join(" "), all.join(" "));
+            eprintln!("language: {found:?}");
         }
-        Ok(best)
+        let last = self.last_lang.clone().filter(|l| langs.contains(l)).unwrap_or_else(|| langs[0].clone());
+        let lang = match found {
+            Some((l, p)) if p >= sure_enough(audio.len()) => l,
+            _ => last,
+        };
+        Ok(lang)
     }
 
+    /// `fast` is the live preview, which always uses TinyASR.
     pub fn transcribe(&mut self, profile: Profile, audio: &[f32], fast: bool, abort: Option<&Arc<AtomicBool>>) -> Result<String> {
-        let words = crate::history::words();
-        let (model, lang) = if profile == Profile::Auto {
-            let lang = self.pick_language(audio)?;
-            (if lang == "te" { Profile::Te } else { Profile::Auto }, lang)
-        } else {
-            (profile, profile.name().to_string())
+        let lang = match profile {
+            Profile::Auto => self.pick_language(audio)?,
+            p => p.name().to_string(),
         };
-        let prompt = if fast || model == Profile::Te { None } else { words.prompt.as_deref() };
-        let text = self.run(model, &lang, audio, fast, abort, prompt)?;
-        Ok(crate::history::apply_fixes(&text, &words.fixes))
-    }
-
-    fn run(&mut self, profile: Profile, lang: &str, audio: &[f32], fast: bool, abort: Option<&Arc<AtomicBool>>, prompt: Option<&str>) -> Result<String> {
-        let threads = self.threads;
-        let pieces = match profile.chunk_secs() {
-            Some(secs) => split_on_silence(audio, secs * RATE),
-            None => vec![audio],
-        };
-        let state = self.state(profile)?;
-        let mut out = Vec::new();
-        for piece in pieces {
-            if piece.len() < RATE / 4 || rms(piece) < 0.004 {
-                continue;
-            }
-            let strategy = if fast || profile != Profile::Te {
-                SamplingStrategy::Greedy { best_of: 1 }
-            } else {
-                SamplingStrategy::BeamSearch { beam_size: 5, patience: -1.0 }
-            };
-            let mut p = FullParams::new(strategy);
-            p.set_language(Some(lang));
-            p.set_n_threads(threads);
-            p.set_no_context(true);
-            p.set_no_timestamps(true);
-            p.set_suppress_blank(true);
-            p.set_suppress_nst(true);
-            p.set_print_special(false);
-            p.set_print_progress(false);
-            p.set_print_realtime(false);
-            p.set_print_timestamps(false);
-            if profile == Profile::Te {
-                p.set_temperature_inc(0.0);
-            }
-            if let Some(prompt) = prompt {
-                p.set_initial_prompt(prompt);
-            }
-            if let Some(flag) = abort {
-                let flag = flag.clone();
-                p.set_abort_callback_safe(move || flag.load(Ordering::SeqCst));
-            }
-            let mut padded;
-            let data = if piece.len() < RATE + RATE / 10 {
-                padded = piece.to_vec();
-                padded.resize(RATE + RATE / 10, 0.0);
-                &padded[..]
-            } else {
-                piece
-            };
-            if abort.is_some_and(|f| f.load(Ordering::SeqCst)) {
-                bail!("aborted");
-            }
-            state.full(p, data).context("whisper run")?;
-            for seg in state.as_iter() {
-                let text = seg.to_str_lossy().map(|s| s.trim().to_string()).unwrap_or_default();
-                if !text.is_empty() && !is_noise(&text) {
-                    out.push(text);
+        self.last_lang = Some(lang.clone());
+        if !fast {
+            self.by_gemma = false;
+            if lang == "en" && crate::gemma::on() {
+                match crate::gemma::transcribe(audio) {
+                    Ok(text) => {
+                        self.by_gemma = true;
+                        return Ok(crate::history::apply_fixes(&text, &crate::history::words().fixes));
+                    }
+                    Err(e) => eprintln!("using TinyASR instead: {e:#}"),
                 }
             }
         }
-        let text = out.join(" ");
-        let bare = text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        if matches!(bare.as_str(), "you" | "so" | "bye" | "thank you" | "thanks for watching" | "thank you for watching") {
-            return Ok(String::new());
-        }
-        Ok(text)
+        self.tiny(&lang, audio, fast, abort)
     }
-}
 
-fn prefer_discrete_gpu() {
-    if std::env::var_os("GGML_VK_VISIBLE_DEVICES").is_some() {
-        return;
-    }
-    let Ok(out) = std::process::Command::new("vulkaninfo").arg("--summary").output() else { return };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut gpu = None;
-    for line in text.lines() {
-        if let Some(n) = line.strip_prefix("GPU").and_then(|r| r.strip_suffix(':')) {
-            gpu = n.parse::<u32>().ok();
-        } else if line.contains("PHYSICAL_DEVICE_TYPE_DISCRETE_GPU") {
-            if let Some(n) = gpu {
-                unsafe { std::env::set_var("GGML_VK_VISIBLE_DEVICES", n.to_string()) };
-                return;
+    pub fn tiny(&mut self, lang: &str, audio: &[f32], fast: bool, abort: Option<&Arc<AtomicBool>>) -> Result<String> {
+        let words = crate::history::words();
+        let hints: Vec<String> = if fast { Vec::new() } else { words.names.iter().chain(&self.hints).cloned().collect() };
+        let models = self.load(lang)?;
+        let mut t = Transcription::new(models, lang, if fast { 1 } else { DEFAULT_BEAM }).map_err(|e| anyhow!(e))?;
+        t.set_context_phrases(&hints.iter().map(String::as_str).collect::<Vec<_>>(), DEFAULT_CONTEXT_SCORE);
+        t.push(audio);
+        t.finish();
+        let mut text = String::new();
+        for w in t.flatten() {
+            if abort.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                bail!("aborted");
             }
+            if !text.is_empty() && !w.join {
+                text.push(' ');
+            }
+            text.push_str(&w.text);
         }
+        // TinyASR ends a clip with "..." when it expects more speech, which short phrases often trigger.
+        // The Telugu model likes to end with a stray quote mark.
+        let text = text.trim().trim_end_matches('\'');
+        Ok(crate::history::apply_fixes(text.strip_suffix("...").unwrap_or(text), &words.fixes))
     }
 }
 
-fn is_noise(text: &str) -> bool {
-    let t = text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-    t.is_empty() || matches!(t.as_str(), "blank_audio" | "music" | "silence" | "inaudible")
+/// The likeliest of `langs` and its share among them. `Model::detect` reports the share among all 78 languages instead.
+fn likeliest(m: &lid::Model, audio: &[f32], langs: &[&str]) -> Option<(String, f32)> {
+    let speech = m.speech(audio).filter(|s| !s.is_empty())?;
+    let p = m.restrict(&m.predict_parallel(&speech, lid::Mode::Fast), langs);
+    let of = |l: &str| m.languages().iter().position(|x| x == l).map_or(0.0, |i| p[i]);
+    let total: f32 = langs.iter().map(|l| of(l)).sum();
+    let best = langs.iter().max_by(|a, b| of(a).total_cmp(&of(b)))?;
+    (total > 0.0).then(|| (best.to_string(), of(best) / total))
+}
+
+/// How sure the language detector must be to switch language. Short clips fool it; the limits are TinyASR's own advice.
+fn sure_enough(samples: usize) -> f32 {
+    match samples as f32 / RATE as f32 {
+        s if s < 2.0 => 0.85,
+        s if s < 5.0 => 0.75,
+        _ => 0.6,
+    }
 }
 
 pub fn rms(x: &[f32]) -> f32 {
@@ -251,29 +214,4 @@ pub fn rms(x: &[f32]) -> f32 {
         return 0.0;
     }
     (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
-}
-
-fn split_on_silence(audio: &[f32], max: usize) -> Vec<&[f32]> {
-    const FRAME: usize = RATE * 30 / 1000;
-    let mut out = Vec::new();
-    let mut start = 0;
-    while audio.len() - start > max {
-        let lo = start + max / 2;
-        let hi = start + max;
-        let mut best = hi;
-        let mut best_e = f32::MAX;
-        let mut i = lo;
-        while i + FRAME <= hi {
-            let e = rms(&audio[i..i + FRAME]);
-            if e < best_e {
-                best_e = e;
-                best = i + FRAME / 2;
-            }
-            i += FRAME;
-        }
-        out.push(&audio[start..best]);
-        start = best;
-    }
-    out.push(&audio[start..]);
-    out
 }
