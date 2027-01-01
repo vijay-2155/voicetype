@@ -20,7 +20,7 @@ pub struct VoiceTray {
 
 const AUTO_STOP: [f32; 5] = [0.0, 1.0, 1.5, 2.0, 3.0];
 
-const PROFILES: [Profile; 3] = [Profile::Auto, Profile::En, Profile::Te];
+const PROFILES: [Profile; 4] = [Profile::En, Profile::Te, Profile::Hi, Profile::Auto];
 
 fn send_async(cmd: String) {
     std::thread::spawn(move || crate::send(&cmd));
@@ -73,7 +73,7 @@ impl ksni::Tray for VoiceTray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         let description = match self.state {
-            State::Idle => format!("{} · Meta+Space to dictate", self.profile.label()),
+            State::Idle => format!("{} · hold Ctrl to talk", self.profile.label()),
             State::Recording(p) => format!("Listening ({})", p.label()),
             State::Busy => "Transcribing…".into(),
         };
@@ -139,9 +139,10 @@ impl ksni::Tray for VoiceTray {
                             send_async(format!("mode {}", PROFILES[i].name()));
                         }),
                         options: vec![
-                            RadioItem { label: "Auto detect".into(), ..Default::default() },
                             RadioItem { label: "English".into(), ..Default::default() },
                             RadioItem { label: "Telugu (తెలుగు)".into(), ..Default::default() },
+                            RadioItem { label: "Hindi (हिन्दी)".into(), ..Default::default() },
+                            RadioItem { label: "Detect (can guess wrong)".into(), ..Default::default() },
                         ],
                     }
                     .into(),
@@ -179,7 +180,7 @@ impl ksni::Tray for VoiceTray {
                         options: AUTO_STOP
                             .iter()
                             .map(|s| RadioItem {
-                                label: if *s == 0.0 { "Off (press Meta+Space to stop)".into() } else { format!("{s} seconds") },
+                                label: if *s == 0.0 { "Off".into() } else { format!("{s} seconds") },
                                 ..Default::default()
                             })
                             .collect(),

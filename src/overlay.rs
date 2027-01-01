@@ -32,15 +32,20 @@ pub enum UiMsg {
     Pause(f32),
     Partial(String),
     Transcribing,
+    /// About to act on this unless cancelled within `CONFIRM`.
+    Confirm(String),
     Done(String),
     Error(String),
     Hide,
 }
 
+pub const CONFIRM: Duration = Duration::from_secs(3);
+
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
     Listening,
     Transcribing,
+    Confirm,
     Done,
     Error,
 }
@@ -148,13 +153,20 @@ impl Ui {
             }
             UiMsg::Pause(p) => self.pause = p,
             UiMsg::Partial(t) => {
-                if self.mode == Mode::Listening {
+                if matches!(self.mode, Mode::Listening | Mode::Transcribing) {
                     self.text = t;
                 }
             }
             UiMsg::Transcribing => {
                 self.mode = Mode::Transcribing;
                 self.pause = 0.0;
+                self.since = Instant::now();
+            }
+            UiMsg::Confirm(t) => {
+                self.mode = Mode::Confirm;
+                self.label = "CTRL = STOP";
+                // The popup keeps the end of long text; here the start matters.
+                self.text = if t.chars().count() > 130 { t.chars().take(130).chain(['…']).collect() } else { t };
                 self.since = Instant::now();
             }
             UiMsg::Done(t) => {
@@ -202,7 +214,7 @@ impl Ui {
                 return;
             }
         }
-        if self.surf.is_some() && matches!(self.mode, Mode::Listening | Mode::Transcribing) {
+        if self.surf.is_some() && matches!(self.mode, Mode::Listening | Mode::Transcribing | Mode::Confirm) {
             self.dirty = true;
         }
         let ready = self.surf.as_ref().is_some_and(|s| s.configured && !s.frame_pending);
@@ -283,7 +295,7 @@ impl Ui {
                     }
                 }
             }
-            Mode::Transcribing => {
+            Mode::Transcribing | Mode::Confirm => {
                 for i in 0..3 {
                     let a = ((t * 5.0 - i as f32 * 0.7).sin() * 0.5 + 0.5) * 200.0 + 55.0;
                     paint.set_color_rgba8(190, 180, 255, a as u8);
@@ -311,14 +323,19 @@ impl Ui {
             }
         }
 
-        if self.mode == Mode::Listening && self.pause > 0.0 {
+        let progress = match self.mode {
+            Mode::Listening => self.pause,
+            Mode::Confirm => (t / CONFIRM.as_secs_f32()).min(1.0),
+            _ => 0.0,
+        };
+        if progress > 0.0 {
             let inset = 24.0 * sf;
             let track_w = pw as f32 - 2.0 * inset;
             let y = ph as f32 - 6.0 * sf;
             paint.set_color_rgba8(255, 255, 255, 26);
             pix.fill_path(&rounded(inset, y, track_w, 2.5 * sf, 1.25 * sf), &paint, FillRule::Winding, Transform::identity(), None);
             paint.set_color_rgba8(74, 222, 128, 230);
-            pix.fill_path(&rounded(inset, y, (track_w * self.pause).max(2.5 * sf), 2.5 * sf, 1.25 * sf), &paint, FillRule::Winding, Transform::identity(), None);
+            pix.fill_path(&rounded(inset, y, (track_w * progress).max(2.5 * sf), 2.5 * sf, 1.25 * sf), &paint, FillRule::Winding, Transform::identity(), None);
         }
 
         let color = match (self.mode, placeholder) {

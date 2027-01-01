@@ -6,7 +6,8 @@ pub fn type_text(text: &str) {
     if text.is_empty() {
         return;
     }
-    if text.is_ascii() {
+    // A typed line break is the Enter key, which would send a chat message early, so paste those.
+    if text.is_ascii() && !text.contains('\n') {
         let _ = Command::new("ydotool").args(["type", "-d", "2", "-H", "2", "--", text]).status();
         return;
     }
@@ -23,4 +24,17 @@ pub fn type_text(text: &str) {
             let _ = c.wait();
         }
     }
+}
+
+fn paste(args: &[&str]) -> String {
+    let out = Command::new("wl-paste").args(["-n", "-t", "text"]).args(args).stderr(Stdio::null()).output();
+    out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().chars().take(20_000).collect()).unwrap_or_default()
+}
+
+pub fn copied() -> String {
+    paste(&[])
+}
+
+pub fn selected() -> String {
+    paste(&["-p"])
 }

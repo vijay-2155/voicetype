@@ -4,16 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-FEATURES="--features vulkan"
 GET_MODEL=1
 for arg in "$@"; do
     case "$arg" in
-        --cpu) FEATURES="" ;;
         --no-model) GET_MODEL=0 ;;
         -h|--help)
-            echo "usage: ./install.sh [--cpu] [--no-model]"
-            echo "  --cpu       build without the Vulkan GPU backend"
-            echo "  --no-model  skip downloading the speech model (574 MB)"
+            echo "usage: ./install.sh [--no-model]"
+            echo "  --no-model  skip downloading the speech models (110 MB)"
             exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 1 ;;
     esac
@@ -25,7 +22,8 @@ DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 MODELS="${VOICETYPE_MODELS:-$DATA/voicetype/models}"
 APPS="$DATA/applications"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+# A fixed revision, so the models always match the bundled TinyASR code.
+MODEL_URL="https://huggingface.co/TelegramMessenger/TinyASR/resolve/688bb321efd4609a4ff1378647faba0a6ce4e48e/models"
 
 say() { printf '\033[1;35m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
@@ -37,31 +35,27 @@ done
 if ((${#missing[@]})); then
     warn "missing: ${missing[*]}"
     echo "Install them first, for example:"
-    echo "  Fedora:        sudo dnf install cargo pipewire-utils pulseaudio-utils wl-clipboard ydotool curl glslc vulkan-loader-devel"
-    echo "  Ubuntu/Debian: sudo apt install cargo pipewire-bin pulseaudio-utils wl-clipboard ydotool curl glslc libvulkan-dev cmake clang"
-    echo "  Arch:          sudo pacman -S rust pipewire libpulse wl-clipboard ydotool curl shaderc vulkan-icd-loader cmake clang"
+    echo "  Fedora:        sudo dnf install cargo pipewire-utils pulseaudio-utils wl-clipboard ydotool curl"
+    echo "  Ubuntu/Debian: sudo apt install cargo pipewire-bin pulseaudio-utils wl-clipboard ydotool curl"
+    echo "  Arch:          sudo pacman -S rust pipewire libpulse wl-clipboard ydotool curl"
     exit 1
 fi
 
-if [[ -n "$FEATURES" ]] && ! command -v glslc >/dev/null; then
-    warn "glslc not found, building for CPU only (install glslc/shaderc for GPU speed)"
-    FEATURES=""
-fi
-
 say "Building (this takes a few minutes the first time)"
-cargo build --release $FEATURES
+cargo build --release
 install -Dm755 target/release/voicetype "$BIN"
 say "Installed $BIN"
 
 if ((GET_MODEL)); then
     mkdir -p "$MODELS"
-    if [[ ! -s "$MODELS/ggml-large-v3-turbo-q5_0.bin" ]]; then
-        say "Downloading Whisper large-v3-turbo (574 MB) to $MODELS"
-        curl -L --fail -C - -o "$MODELS/ggml-large-v3-turbo-q5_0.bin.part" "$MODEL_URL"
-        mv "$MODELS/ggml-large-v3-turbo-q5_0.bin.part" "$MODELS/ggml-large-v3-turbo-q5_0.bin"
-    else
-        say "Model already present"
-    fi
+    for f in en-ru-uk.tzf ta-te-kn-ml.tzf hi-mr-ur.tzf silero_vad.onnx tinylid.bin; do
+        [[ -s "$MODELS/$f" ]] && continue
+        say "Downloading $f"
+        curl -L --fail -o "$MODELS/$f.gz.part" "$MODEL_URL/$f.gz"
+        gzip -dc "$MODELS/$f.gz.part" > "$MODELS/$f.part"
+        mv "$MODELS/$f.part" "$MODELS/$f"
+        rm "$MODELS/$f.gz.part"
+    done
 fi
 
 mkdir -p "$APPS" "$UNITS"
@@ -75,11 +69,21 @@ if ! pgrep -x ydotoold >/dev/null && ! systemctl is-active --quiet ydotool 2>/de
     YDOTOOL_USER=1
 fi
 
-if [[ ! -w /dev/uinput ]]; then
-    warn "Your user cannot write /dev/uinput, so typing will not work yet. Run once, then log out and back in:"
-    echo "  echo 'KERNEL==\"uinput\", MODE=\"0660\", GROUP=\"input\"' | sudo tee /etc/udev/rules.d/99-uinput.rules"
-    echo "  sudo udevadm control --reload && sudo udevadm trigger"
-    echo "  sudo usermod -aG input \$USER"
+# Shortcuts from older versions; holding Ctrl replaces them.
+rm -f "$APPS/voicetype-auto.desktop" "$APPS/voicetype-te.desktop"
+
+can_read_keyboard() {
+    local name
+    for name in /sys/class/input/event*/device/name; do
+        [[ -r "/dev/input/$(basename "$(dirname "$(dirname "$name")")")" ]] && grep -qi keyboard "$name" && return 0
+    done
+    return 1
+}
+if [[ ! -w /dev/uinput ]] || ! can_read_keyboard; then
+    warn "Holding Ctrl to talk needs permission to read your keyboard. Be aware that every program you run could then"
+    warn "read your keystrokes too. If that is fine with you, run this once:"
+    echo "  sudo install -m644 $PWD/packaging/70-voicetype.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=input --subsystem-match=misc --action=change"
+    echo "Otherwise bind a shortcut in your desktop settings to:  $BIN toggle"
 fi
 
 systemctl --user daemon-reload
@@ -89,13 +93,4 @@ fi
 systemctl --user enable voicetype.service >/dev/null
 systemctl --user restart voicetype.service
 
-if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]] && command -v kwriteconfig6 >/dev/null; then
-    kwriteconfig6 --file kglobalshortcutsrc --group services --group voicetype-auto.desktop --key _launch "Meta+Space"
-    kwriteconfig6 --file kglobalshortcutsrc --group services --group voicetype-te.desktop --key _launch "Meta+Shift+Space"
-    command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
-    say "Shortcuts set: Meta+Space (dictate), Meta+Shift+Space (Telugu). Log out and in if they don't respond yet."
-else
-    say "Bind a keyboard shortcut in your desktop settings to:  $BIN toggle"
-fi
-
-say "Done. Press your shortcut, speak, and pause for 2 seconds."
+say "Done. Hold Ctrl, speak, and let go."

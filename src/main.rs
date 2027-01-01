@@ -1,9 +1,13 @@
 mod audio;
+mod commands;
 mod engine;
 mod history;
+mod hotkey;
 mod output;
 mod overlay;
 mod tray;
+mod window;
+mod writer;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,6 +20,7 @@ use anyhow::{Context, Result};
 use smithay_client_toolkit::reexports::calloop::channel;
 
 use audio::Recorder;
+use commands::{Catalog, Command};
 use engine::{Engine, Profile, RATE};
 use overlay::UiMsg;
 use tray::{State, VoiceTray};
@@ -28,7 +33,7 @@ fn set_tray(tray: &Tray, f: impl FnOnce(&mut VoiceTray)) {
     }
 }
 
-fn runtime_dir() -> PathBuf {
+pub fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
@@ -44,6 +49,7 @@ struct Session {
     profile: Profile,
     stop: Arc<AtomicBool>,
     spec: Spec,
+    held: bool,
 }
 
 struct Ctl {
@@ -51,6 +57,10 @@ struct Ctl {
     ui: channel::Sender<UiMsg>,
     session: Option<Session>,
     busy: Arc<AtomicBool>,
+    /// True while the popup waits before acting; clearing it cancels.
+    confirming: Arc<AtomicBool>,
+    /// Recording since Ctrl went down, so words spoken before it counts as held are not cut off.
+    early: Option<Recorder>,
     settings: history::Settings,
     tray: Tray,
     next_id: u64,
@@ -68,7 +78,7 @@ impl Ctl {
                 } else if self.busy.load(Ordering::SeqCst) {
                     "busy".into()
                 } else {
-                    match self.start(profile) {
+                    match self.start(profile, false) {
                         Ok(()) => "recording".into(),
                         Err(e) => {
                             let _ = self.ui.send(UiMsg::Error(format!("Mic failed: {e}")));
@@ -77,10 +87,32 @@ impl Ctl {
                     }
                 }
             }
+            "hold" => {
+                if self.session.is_none() && !self.busy.load(Ordering::SeqCst) {
+                    if let Err(e) = self.start(self.profile(), true) {
+                        let _ = self.ui.send(UiMsg::Error(format!("Mic failed: {e}")));
+                    }
+                }
+                self.early = None;
+                "ok".into()
+            }
+            "press" => {
+                let acting = self.confirming.swap(false, Ordering::SeqCst);
+                if !acting && self.session.is_none() && !self.busy.load(Ordering::SeqCst) {
+                    self.early = self.record().ok();
+                }
+                "ok".into()
+            }
+            "unpress" => {
+                self.early = None;
+                "ok".into()
+            }
+            "cancel" if self.session.is_none() && self.confirming.swap(false, Ordering::SeqCst) => "cancelled".into(),
             "cancel" => match self.session.take() {
                 Some(s) => {
                     s.stop.store(true, Ordering::SeqCst);
-                    s.rec.cancel();
+                    drop(s.rec);
+                    eprintln!("recording cancelled");
                     let _ = self.ui.send(UiMsg::Hide);
                     set_tray(&self.tray, |t| t.state = State::Idle);
                     "cancelled".into()
@@ -120,7 +152,7 @@ impl Ctl {
                     set_tray(&self.tray, |t| t.profile = p);
                     format!("mode {}", p.name())
                 }
-                None => "usage: mode auto|en|te".into(),
+                None => "usage: mode en|te|hi|auto".into(),
             },
             "mic" => {
                 let mic = parts.next().filter(|m| *m != "default").map(str::to_string);
@@ -149,14 +181,21 @@ impl Ctl {
     }
 
     fn profile(&self) -> Profile {
-        Profile::parse(&self.settings.profile).unwrap_or(Profile::Auto)
+        Profile::parse(&self.settings.profile).unwrap_or(Profile::En)
     }
 
-    fn start(&mut self, profile: Profile) -> Result<()> {
+    fn record(&self) -> Result<Recorder> {
         let ui = self.ui.clone();
-        let rec = Recorder::start(self.settings.mic.as_deref(), move |l| {
+        Recorder::start(self.settings.mic.as_deref(), move |l| {
             let _ = ui.send(UiMsg::Level(l));
-        })?;
+        })
+    }
+
+    fn start(&mut self, profile: Profile, held: bool) -> Result<()> {
+        let rec = match self.early.take() {
+            Some(rec) => rec,
+            None => self.record()?,
+        };
         let _ = self.ui.send(UiMsg::Listening(profile.label()));
         let stop = Arc::new(AtomicBool::new(false));
         let samples = rec.samples.clone();
@@ -165,7 +204,7 @@ impl Ctl {
         let ui = self.ui.clone();
         self.next_id += 1;
         let id = self.next_id;
-        {
+        if !held {
             let (vad, ui, flag, wait) = (rec.vad.clone(), self.ui.clone(), stop.clone(), self.settings.auto_stop);
             std::thread::spawn(move || watch_pause(id, wait, &vad, &ui, &flag));
         }
@@ -223,7 +262,7 @@ impl Ctl {
                 }
             }
         });
-        self.session = Some(Session { id, rec, profile, stop, spec });
+        self.session = Some(Session { id, rec, profile, stop, spec, held });
         set_tray(&self.tray, |t| t.state = State::Recording(profile));
         eprintln!("recording [{}]", profile.label());
         Ok(())
@@ -239,28 +278,29 @@ impl Ctl {
         let engine = self.engine.clone();
         let ui = self.ui.clone();
         let busy = self.busy.clone();
+        let confirming = self.confirming.clone();
+        let catalog = Catalog::load(&self.settings.projects);
         std::thread::spawn(move || {
             let t = Instant::now();
             let (audio, vad) = s.rec.stop();
             let _ = audio::write_wav(&runtime_dir().join("voicetype-last.wav"), &audio);
             let result = if audio.is_empty() {
-                Ok(String::new())
+                Ok((String::new(), None))
             } else {
                 let mut eng = engine.lock().unwrap();
+                eng.hints = catalog.hints();
                 let early = s.spec.lock().unwrap().take().filter(|(l, _)| !audio::speech_after(&vad, *l));
-                match early {
-                    Some((_, text)) => {
-                        eprintln!("used the transcript made during the pause");
-                        Ok(text)
-                    }
-                    None => eng.transcribe(s.profile, &audio, false, None),
+                if early.is_some() {
+                    eprintln!("used the transcript made during the pause");
                 }
+                hear(&mut eng, s.profile, &audio, early.map(|(_, text)| text), &catalog)
             };
+            // The engine is free again here, so a slow AI service never blocks the next recording.
+            let result = result.map(|(text, english)| corrected(text, english, &catalog));
             match result {
                 Ok(text) if !text.is_empty() => {
                     eprintln!("{:.1}s audio -> {:.2}s: {text}", audio.len() as f32 / RATE as f32, t.elapsed().as_secs_f32());
-                    let _ = ui.send(UiMsg::Done(text.clone()));
-                    output::type_text(&format!("{text} "));
+                    act(&text, &catalog, &ui, &confirming);
                     history::append(s.profile.name(), audio.len() as f32 / RATE as f32, &text);
                     set_tray(&tray, |t| {
                         t.recent.push(text.clone());
@@ -268,6 +308,10 @@ impl Ctl {
                             t.recent.remove(0);
                         }
                     });
+                }
+                Ok(_) if s.held => {
+                    eprintln!("nothing heard while Ctrl was held");
+                    let _ = ui.send(UiMsg::Hide);
                 }
                 Ok(_) => {
                     eprintln!("{:.1}s audio -> nothing heard", audio.len() as f32 / RATE as f32);
@@ -282,6 +326,107 @@ impl Ctl {
             set_tray(&tray, |t| t.state = State::Idle);
         });
     }
+}
+
+/// Commands are in English whatever language is chosen, and names like "Ramayana" in an Indian accent can pass for Telugu.
+/// So a short clip heard in another language is also read as English, and that counts only if it is a command.
+/// Returns the text, and the English reading when it wasn't one.
+fn hear(eng: &mut Engine, profile: Profile, audio: &[f32], early: Option<String>, catalog: &Catalog) -> Result<(String, Option<String>)> {
+    let text = match early {
+        Some(text) => text,
+        None => eng.transcribe(profile, audio, false, None)?,
+    };
+    let english = eng.last_lang.as_deref() == Some("en");
+    if english || audio.len() > 12 * RATE || catalog.parse(&text, window::active).is_some() {
+        return Ok((text, None));
+    }
+    match eng.transcribe(Profile::En, audio, false, None) {
+        Ok(en) if catalog.parse(&en, window::active).is_some() => Ok((en, None)),
+        Ok(en) => Ok((text, Some(en))),
+        Err(_) => Ok((text, None)),
+    }
+}
+
+/// Lets the AI model correct the text, if one is set up. A sentence that already is a command needs no help.
+fn corrected(text: String, english: Option<String>, catalog: &Catalog) -> String {
+    if text.is_empty() || catalog.parse(&text, window::active).is_some() {
+        return text;
+    }
+    let names: Vec<String> = history::words().names.into_iter().chain(catalog.names()).collect();
+    let t = Instant::now();
+    match writer::fix(&text, english.as_deref(), &names) {
+        Ok(Some(fixed)) => {
+            eprintln!("AI correction in {:.2}s, heard: {text}", t.elapsed().as_secs_f32());
+            fixed
+        }
+        Ok(None) => text,
+        Err(e) => {
+            eprintln!("AI correction skipped: {e:#}");
+            text
+        }
+    }
+}
+
+/// Runs the command in `text`, or types it.
+fn act(text: &str, catalog: &Catalog, ui: &channel::Sender<UiMsg>, confirming: &AtomicBool) {
+    let Some(command) = catalog.parse(text, window::active) else {
+        let _ = ui.send(UiMsg::Done(text.to_string()));
+        output::type_text(&format!("{text} "));
+        return;
+    };
+    confirming.store(true, Ordering::SeqCst);
+    let result = match &command {
+        Command::Unclear(why) => Err(anyhow::anyhow!("{why}")),
+        Command::Write(speech) => {
+            let _ = ui.send(UiMsg::Partial(command.describe()));
+            // Only a reply, or a mention of "this", is about the selected text.
+            let about = speech.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w, "reply" | "this"));
+            writer::write(speech, &window::active(), &if about { output::selected() } else { String::new() }).map(|t| {
+                if confirm(&t, ui, confirming) {
+                    let _ = ui.send(UiMsg::Done(t.clone()));
+                    output::type_text(&t);
+                }
+            })
+        }
+        Command::Task { project, prompt } => {
+            let lower = prompt.to_lowercase();
+            let about: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+            let this = about.iter().zip(about.iter().skip(1).chain([&""])).any(|(a, b)| *a == "this" && !matches!(*b, "project" | "repo" | "folder" | "app"));
+            let copied = if this { output::copied() } else { String::new() };
+            let note = if copied.is_empty() { "" } else { " (+ copied text)" };
+            if confirm(&format!("{}{note}", command.describe()), ui, confirming) {
+                let prompt = if copied.is_empty() { prompt.clone() } else { format!("{prompt}\n\nCopied text:\n{copied}") };
+                let _ = ui.send(UiMsg::Done(command.describe()));
+                Command::Task { project: project.clone(), prompt }.run()
+            } else {
+                Ok(())
+            }
+        }
+        _ => {
+            let _ = ui.send(UiMsg::Done(command.describe()));
+            command.run()
+        }
+    };
+    confirming.store(false, Ordering::SeqCst);
+    if let Err(e) = result {
+        eprintln!("command failed: {e:#}");
+        let _ = ui.send(UiMsg::Error(format!("{e}")));
+    }
+}
+
+/// Shows what is about to happen. Tapping Ctrl, or `voicetype cancel`, stops it.
+fn confirm(text: &str, ui: &channel::Sender<UiMsg>, confirming: &AtomicBool) -> bool {
+    let _ = ui.send(UiMsg::Confirm(text.to_string()));
+    let began = Instant::now();
+    while began.elapsed() < overlay::CONFIRM {
+        if !confirming.load(Ordering::SeqCst) {
+            eprintln!("stopped with Ctrl before acting");
+            let _ = ui.send(UiMsg::Hide);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    true
 }
 
 const GRACE: f32 = 0.5;
@@ -328,24 +473,20 @@ fn daemon() -> Result<()> {
     {
         let engine = engine.clone();
         std::thread::spawn(move || {
-            if let Err(e) = engine.lock().unwrap().preload(Profile::Auto) {
+            if let Err(e) = engine.lock().unwrap().preload() {
                 eprintln!("preload failed: {e:#}");
-            }
-            if engine.lock().unwrap().auto_languages.iter().any(|l| l == "te") {
-                if let Err(e) = engine.lock().unwrap().preload(Profile::Te) {
-                    eprintln!("telugu preload skipped: {e:#}");
-                }
             }
         });
     }
     let (tx, rx) = channel::channel();
     let settings = history::Settings::load();
+    engine.lock().unwrap().hints = Catalog::load(&settings.projects).hints();
     let recent = history::load().into_iter().rev().take(10).rev().map(|e| e.text).collect();
     let tray = {
         use ksni::blocking::TrayMethods;
         let t = VoiceTray {
             state: State::Idle,
-            profile: Profile::parse(&settings.profile).unwrap_or(Profile::Auto),
+            profile: Profile::parse(&settings.profile).unwrap_or(Profile::En),
             mic: settings.mic.clone(),
             mics: tray::list_mics(),
             recent,
@@ -359,11 +500,17 @@ fn daemon() -> Result<()> {
             }
         }
     };
-    let ctl = Arc::new(Mutex::new(Ctl { engine, ui: tx, session: None, busy: Arc::new(AtomicBool::new(false)), settings, tray, next_id: 0 }));
+    let ctl = Arc::new(Mutex::new(Ctl { engine, ui: tx, session: None, busy: Arc::new(AtomicBool::new(false)), confirming: Arc::new(AtomicBool::new(false)), early: None, settings, tray, next_id: 0 }));
 
     let path = sock_path();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+    let keys = ctl.clone();
+    std::thread::spawn(move || {
+        hotkey::run(|cmd| {
+            keys.lock().unwrap().command(cmd);
+        })
+    });
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let mut line = String::new();
@@ -371,7 +518,9 @@ fn daemon() -> Result<()> {
             if reader.read_line(&mut line).is_err() {
                 continue;
             }
-            let reply = ctl.lock().unwrap().command(line.trim());
+            let line = line.trim();
+            // These belong to the Ctrl key. From outside, a missing release would leave the microphone on.
+            let reply = if matches!(line.split_whitespace().next(), Some("press" | "unpress" | "hold")) { "unknown command".into() } else { ctl.lock().unwrap().command(line) };
             let _ = (&conn).write_all(reply.as_bytes());
         }
     });
@@ -413,15 +562,27 @@ fn files(args: &[String]) -> Result<()> {
         None => (Profile::Auto, args),
     };
     let mut engine = Engine::new();
-    engine.auto_languages = history::Settings::load().languages;
+    let settings = history::Settings::load();
+    engine.auto_languages = settings.languages;
+    let catalog = Catalog::load(&settings.projects);
+    engine.hints = catalog.hints();
     for f in rest {
         let audio = audio::decode_file(f, std::env::var_os("VOICETYPE_RAW").is_none())?;
         let t = Instant::now();
-        let text = engine.transcribe(profile, &audio, false, None)?;
+        let (text, english) = hear(&mut engine, profile, &audio, None, &catalog)?;
+        let text = corrected(text, english, &catalog);
         eprintln!("-- {f} ({:.1}s audio, {:.2}s)", audio.len() as f32 / RATE as f32, t.elapsed().as_secs_f32());
         println!("{text}");
     }
     Ok(())
+}
+
+/// Shows what a sentence would do, without doing it.
+fn try_sentence(text: &str) {
+    match Catalog::load(&history::Settings::load().projects).parse(text, window::active) {
+        Some(c) => println!("{}", c.describe()),
+        None => println!("Types: {text}"),
+    }
 }
 
 fn main() -> Result<()> {
@@ -429,6 +590,10 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("daemon") => daemon(),
         Some("file") => files(&args[1..]),
+        Some("try") => {
+            try_sentence(&args[1..].join(" "));
+            Ok(())
+        }
         Some("history") => history::window(),
         _ => client(&args),
     }

@@ -163,7 +163,11 @@ impl Recorder {
         (finish_clip(&audio, &vad), vad)
     }
 
-    pub fn cancel(mut self) {
+}
+
+/// A recorder that is let go of must never keep the microphone open.
+impl Drop for Recorder {
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
